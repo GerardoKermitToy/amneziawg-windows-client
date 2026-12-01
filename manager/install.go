@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"strings"
-	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -43,57 +42,32 @@ func InstallManager() error {
 	}
 	path, err := os.Executable()
 	if err != nil {
-		return nil
+		return err
 	}
 
 	// TODO: Do we want to bail if executable isn't being run from the right location?
 
 	serviceName := "AmneziaWGManager"
 	service, err := m.OpenService(serviceName)
-	if err == nil {
-		status, err := service.Query()
-		if err != nil {
-			service.Close()
-			return err
+	if err == windows.ERROR_SERVICE_DOES_NOT_EXIST {
+		config := mgr.Config{
+			ServiceType:  windows.SERVICE_WIN32_OWN_PROCESS,
+			StartType:    mgr.StartAutomatic,
+			ErrorControl: mgr.ErrorNormal,
+			DisplayName:  "AmneziaWG Manager",
 		}
-		if status.State != svc.Stopped {
-			service.Close()
-			if status.State == svc.StartPending {
-				// We were *just* started by something else, so return success here, assuming the other program
-				// starting this does the right thing. This can happen when, e.g., the updater relaunches the
-				// manager service and then invokes amneziawg.exe to raise the UI.
-				return nil
-			}
-			return ErrManagerAlreadyRunning
-		}
-		err = service.Delete()
-		service.Close()
-		if err != nil {
-			return err
-		}
-		for {
-			service, err = m.OpenService(serviceName)
-			if err != nil {
-				break
-			}
-			service.Close()
-			time.Sleep(time.Second / 3)
-		}
+		service, err = m.CreateService(serviceName, path, config, "/managerservice")
 	}
-
-	config := mgr.Config{
-		ServiceType:  windows.SERVICE_WIN32_OWN_PROCESS,
-		StartType:    mgr.StartAutomatic,
-		ErrorControl: mgr.ErrorNormal,
-		DisplayName:  "AmneziaWG Manager",
-	}
-
-	service, err = m.CreateService(serviceName, path, config, "/managerservice")
 	if err != nil {
 		return err
 	}
-	service.Start()
-	return service.Close()
+
+	err = startManagerService(service, path)
+	closeErr := service.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
 }
 
 func UninstallManager() error {
@@ -115,9 +89,10 @@ func UninstallManager() error {
 	return err2
 }
 
-// Tunnel lifecycle operations deliberately have no access to Delete. Only
-// UninstallTunnel, called for an explicit removal request, may delete a service.
-type tunnelService interface {
+// Service lifecycle operations deliberately have no access to Delete. Only
+// explicit uninstall requests may delete a service.
+type managedService interface {
+	serviceRecovery
 	Query() (svc.Status, error)
 	Config() (mgr.Config, error)
 	UpdateConfig(mgr.Config) error
@@ -126,7 +101,36 @@ type tunnelService interface {
 	Close() error
 }
 
-func startTunnelService(service tunnelService, executablePath, configPath string) error {
+func startManagerService(service managedService, executablePath string) error {
+	status, err := service.Query()
+	if err != nil {
+		return err
+	}
+	if status.State == svc.StartPending {
+		// Another process (for example the updater) has already started it.
+		return nil
+	}
+	if status.State != svc.Stopped {
+		return ErrManagerAlreadyRunning
+	}
+	config, err := service.Config()
+	if err != nil {
+		return err
+	}
+	binaryPath := windows.ComposeCommandLine([]string{executablePath, "/managerservice"})
+	if config.BinaryPathName != binaryPath {
+		config.BinaryPathName = binaryPath
+		if err := service.UpdateConfig(config); err != nil {
+			return err
+		}
+	}
+	if err := ensureServiceRecovery(service); err != nil {
+		return err
+	}
+	return service.Start()
+}
+
+func startTunnelService(service managedService, executablePath, configPath string) error {
 	status, err := service.Query()
 	if err != nil {
 		return err
@@ -146,18 +150,36 @@ func startTunnelService(service tunnelService, executablePath, configPath string
 			return err
 		}
 	}
+	if err := ensureServiceRecovery(service); err != nil {
+		return err
+	}
 	return service.Start()
 }
 
-func stopTunnelService(service tunnelService) error {
+func stopTunnelService(service managedService) error {
 	config, err := service.Config()
 	if err != nil {
 		return err
 	}
-	if config.StartType == mgr.StartAutomatic {
-		// A user-deactivated tunnel must not start again after a reboot, even
-		// though its service now remains installed.
-		config.StartType = mgr.StartManual
+	actions, err := service.RecoveryActions()
+	if err != nil {
+		return err
+	}
+	startType := config.StartType
+	if startType == mgr.StartAutomatic {
+		startType = mgr.StartManual
+	}
+	for _, action := range actions {
+		if action.Type == mgr.ServiceRestart {
+			// SCM can already have a restart queued after an earlier failure.
+			// Manual start does not cancel it; disabled prevents it from
+			// reactivating a tunnel that the user has explicitly stopped.
+			startType = mgr.StartDisabled
+			break
+		}
+	}
+	if config.StartType != startType {
+		config.StartType = startType
 		config.DelayedAutoStart = false
 		if err := service.UpdateConfig(config); err != nil {
 			return err
@@ -177,7 +199,7 @@ func InstallTunnel(configPath string) error {
 	}
 	path, err := os.Executable()
 	if err != nil {
-		return nil
+		return err
 	}
 
 	name, err := conf.NameFromPath(configPath)
@@ -190,29 +212,22 @@ func InstallTunnel(configPath string) error {
 		return err
 	}
 	service, err := m.OpenService(serviceName)
-	if err == nil {
-		err = startTunnelService(service, path, configPath)
-		go trackTunnelService(name, service) // Pass off reference to handle.
-		return err
+	if err == windows.ERROR_SERVICE_DOES_NOT_EXIST {
+		config := mgr.Config{
+			ServiceType:  windows.SERVICE_WIN32_OWN_PROCESS,
+			StartType:    mgr.StartAutomatic,
+			ErrorControl: mgr.ErrorNormal,
+			Dependencies: []string{"Nsi", "TcpIp"},
+			DisplayName:  "AmneziaWG Tunnel: " + name,
+			SidType:      windows.SERVICE_SID_TYPE_UNRESTRICTED,
+		}
+		service, err = m.CreateService(serviceName, path, config, "/tunnelservice", configPath)
 	}
-	if err != windows.ERROR_SERVICE_DOES_NOT_EXIST {
-		return err
-	}
-
-	config := mgr.Config{
-		ServiceType:  windows.SERVICE_WIN32_OWN_PROCESS,
-		StartType:    mgr.StartAutomatic,
-		ErrorControl: mgr.ErrorNormal,
-		Dependencies: []string{"Nsi", "TcpIp"},
-		DisplayName:  "AmneziaWG Tunnel: " + name,
-		SidType:      windows.SERVICE_SID_TYPE_UNRESTRICTED,
-	}
-	service, err = m.CreateService(serviceName, path, config, "/tunnelservice", configPath)
 	if err != nil {
 		return err
 	}
 
-	err = service.Start()
+	err = startTunnelService(service, path, configPath)
 	go trackTunnelService(name, service) // Pass off reference to handle.
 	return err
 }

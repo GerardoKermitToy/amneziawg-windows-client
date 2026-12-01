@@ -15,6 +15,7 @@ import (
 )
 
 type testTunnelService struct {
+	testServiceRecovery
 	status     svc.Status
 	config     mgr.Config
 	queryErr   error

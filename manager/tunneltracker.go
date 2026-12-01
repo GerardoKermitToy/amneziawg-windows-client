@@ -182,7 +182,7 @@ func trackTunnelService(tunnelName string, service *mgr.Service) {
 	})
 }
 
-func monitorTunnelService(tunnelName string, service tunnelService, track func(func(uint32) bool) error) {
+func monitorTunnelService(tunnelName string, service managedService, track func(func(uint32) bool) error) {
 	trackedTunnelsLock.Lock()
 	if _, found := trackedTunnels[tunnelName]; found {
 		trackedTunnelsLock.Unlock()
