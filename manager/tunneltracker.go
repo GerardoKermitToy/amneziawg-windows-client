@@ -148,7 +148,9 @@ func trackService(service *mgr.Service, callback func(status uint32) bool) error
 		NotifyCallback: serviceTrackerCallbackPtr,
 	}
 	for {
-		err := windows.NotifyServiceStatusChange(service.Handle, serviceNotifications, notifier)
+		// Stopped services remain installed and monitored. Exclude the last
+		// reported state to avoid receiving it immediately on every subscription.
+		err := windows.NotifyServiceStatusChange(service.Handle, serviceNotifications&^svcStateToNotifyState(notifier.ServiceStatus.CurrentState), notifier)
 		switch err {
 		case nil:
 			for {
@@ -168,13 +170,19 @@ func trackService(service *mgr.Service, callback func(status uint32) bool) error
 		default:
 			return err
 		}
-		if callback(svcStateToNotifyState(notifier.ServiceStatus.CurrentState)) {
+		if callback(notifier.NotificationTriggered) {
 			return nil
 		}
 	}
 }
 
 func trackTunnelService(tunnelName string, service *mgr.Service) {
+	monitorTunnelService(tunnelName, service, func(callback func(uint32) bool) error {
+		return trackService(service, callback)
+	})
+}
+
+func monitorTunnelService(tunnelName string, service tunnelService, track func(func(uint32) bool) error) {
 	trackedTunnelsLock.Lock()
 	if _, found := trackedTunnels[tunnelName]; found {
 		trackedTunnelsLock.Unlock()
@@ -194,20 +202,10 @@ func trackTunnelService(tunnelName string, service *mgr.Service) {
 		trackedTunnelsLock.Unlock()
 	}()
 
-	for i := 0; i < 20; i++ {
-		if i > 0 {
-			time.Sleep(time.Second / 5)
-		}
-		if status, err := service.Query(); err != nil || status.State != svc.Stopped {
-			break
-		}
-	}
-
-	checkForDisabled := func() (shouldReturn bool) {
-		config, err := service.Config()
-		if err == windows.ERROR_SERVICE_MARKED_FOR_DELETE || (err != nil && config.StartType == windows.SERVICE_DISABLED) {
-			log.Printf("[%s] Found disabled service via timeout, so deleting", tunnelName)
-			service.Delete()
+	checkForDeleted := func() (shouldReturn bool) {
+		_, err := service.Config()
+		if err == windows.ERROR_SERVICE_MARKED_FOR_DELETE {
+			log.Printf("[%s] Service has been marked for deletion, stopping tracker", tunnelName)
 			trackedTunnelsLock.Lock()
 			trackedTunnels[tunnelName] = TunnelStopped
 			trackedTunnelsLock.Unlock()
@@ -216,11 +214,16 @@ func trackTunnelService(tunnelName string, service *mgr.Service) {
 		}
 		return false
 	}
-	if checkForDisabled() {
+	if checkForDeleted() {
 		return
 	}
 	lastState := TunnelUnknown
-	err := trackService(service, func(status uint32) bool {
+	err := track(func(status uint32) bool {
+		if status == 0 {
+			if serviceStatus, err := service.Query(); err == nil {
+				status = svcStateToNotifyState(uint32(serviceStatus.State))
+			}
+		}
 		state := notifyStateToTunState(status)
 		var tunnelError error
 		if state == TunnelStopped {
@@ -239,9 +242,6 @@ func trackTunnelService(tunnelName string, service *mgr.Service) {
 					}
 				}
 			}
-			if tunnelError != nil {
-				service.Delete()
-			}
 		}
 		if state != lastState {
 			trackedTunnelsLock.Lock()
@@ -250,12 +250,11 @@ func trackTunnelService(tunnelName string, service *mgr.Service) {
 			IPCServerNotifyTunnelChange(tunnelName, state, tunnelError)
 			lastState = state
 		}
-		if state == TunnelUnknown && checkForDisabled() {
-			return true
-		}
-		return state == TunnelStopped
+		// Keep observing stopped services so that an in-place restart (including
+		// one from services.msc) does not require a new service database event.
+		return status&(windows.SERVICE_NOTIFY_DELETE_PENDING|windows.SERVICE_NOTIFY_DELETED) != 0 || checkForDeleted()
 	})
-	if err != nil && !checkForDisabled() {
+	if err != nil && !checkForDeleted() {
 		trackedTunnelsLock.Lock()
 		trackedTunnels[tunnelName] = TunnelStopped
 		trackedTunnelsLock.Unlock()

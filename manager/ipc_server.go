@@ -101,7 +101,7 @@ func (s *ManagerService) Start(tunnelName string) error {
 }
 
 func (s *ManagerService) Stop(tunnelName string) error {
-	err := UninstallTunnel(tunnelName)
+	err := StopTunnel(tunnelName)
 	if err == windows.ERROR_SERVICE_DOES_NOT_EXIST {
 		_, notExistsError := conf.LoadFromName(tunnelName)
 		if notExistsError == nil {
@@ -122,12 +122,24 @@ func (s *ManagerService) WaitForStop(tunnelName string) error {
 	}
 	for {
 		service, err := m.OpenService(serviceName)
-		if err == nil || err == windows.ERROR_SERVICE_MARKED_FOR_DELETE {
-			service.Close()
-			time.Sleep(time.Second / 3)
-		} else {
+		switch err {
+		case windows.ERROR_SERVICE_DOES_NOT_EXIST:
 			return nil
+		case windows.ERROR_SERVICE_MARKED_FOR_DELETE:
+			// Explicit deletion must also finish releasing the service name.
+		case nil:
+			status, queryErr := service.Query()
+			service.Close()
+			if queryErr == nil && status.State == svc.Stopped {
+				return nil
+			}
+			if queryErr != nil && queryErr != windows.ERROR_SERVICE_MARKED_FOR_DELETE {
+				return queryErr
+			}
+		default:
+			return err
 		}
+		time.Sleep(time.Second / 3)
 	}
 }
 
@@ -135,8 +147,8 @@ func (s *ManagerService) Delete(tunnelName string) error {
 	if s.elevatedToken == 0 {
 		return windows.ERROR_ACCESS_DENIED
 	}
-	err := s.Stop(tunnelName)
-	if err != nil {
+	err := UninstallTunnel(tunnelName)
+	if err != nil && err != windows.ERROR_SERVICE_DOES_NOT_EXIST {
 		return err
 	}
 	return conf.DeleteName(tunnelName)
@@ -226,7 +238,7 @@ func (s *ManagerService) Quit(stopTunnelsOnQuit bool) (alreadyQuit bool, err err
 			return false, err
 		}
 		for _, name := range names {
-			UninstallTunnel(name)
+			s.Stop(name)
 		}
 	}
 
