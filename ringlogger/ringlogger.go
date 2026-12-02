@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"os"
 	"runtime"
 	"strconv"
 	"sync/atomic"
@@ -39,25 +38,30 @@ type logMem struct {
 
 type Ringlogger struct {
 	tag      string
-	file     *os.File
 	mapping  windows.Handle
 	log      *logMem
 	readOnly bool
 }
 
-func NewRinglogger(filename, tag string) (*Ringlogger, error) {
+// NewRinglogger opens a shared, pagefile-backed buffer, never a disk file.
+// An empty mappingName creates a private buffer.
+func NewRinglogger(mappingName, tag string) (*Ringlogger, error) {
+	return newRinglogger(mappingName, tag, nil)
+}
+
+func newRinglogger(mappingName, tag string, attributes *windows.SecurityAttributes) (*Ringlogger, error) {
 	if len(tag) > maxTagLength {
 		return nil, windows.ERROR_LABEL_TOO_LONG
 	}
-	file, err := os.OpenFile(filename, os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, err
+	var name *uint16
+	var err error
+	if mappingName != "" {
+		name, err = windows.UTF16PtrFromString(mappingName)
+		if err != nil {
+			return nil, err
+		}
 	}
-	err = file.Truncate(int64(unsafe.Sizeof(logMem{})))
-	if err != nil {
-		return nil, err
-	}
-	mapping, err := windows.CreateFileMapping(windows.Handle(file.Fd()), nil, windows.PAGE_READWRITE, 0, 0, nil)
+	mapping, err := windows.CreateFileMapping(windows.InvalidHandle, attributes, windows.PAGE_READWRITE, 0, uint32(unsafe.Sizeof(logMem{})), name)
 	if err != nil && err != windows.ERROR_ALREADY_EXISTS {
 		return nil, err
 	}
@@ -66,7 +70,6 @@ func NewRinglogger(filename, tag string) (*Ringlogger, error) {
 		windows.CloseHandle(mapping)
 		return nil, err
 	}
-	rl.file = file
 	return rl, nil
 }
 
@@ -79,18 +82,19 @@ func NewRingloggerFromInheritedMappingHandle(handleStr, tag string) (*Ringlogger
 }
 
 func newRingloggerFromMappingHandle(mappingHandle windows.Handle, tag string, access uint32) (*Ringlogger, error) {
-	view, err := windows.MapViewOfFile(mappingHandle, access, 0, 0, 0)
+	view, err := windows.MapViewOfFile(mappingHandle, access, 0, 0, uintptr(unsafe.Sizeof(logMem{})))
 	if err != nil {
 		return nil, err
 	}
 	log := (*logMem)(unsafe.Pointer(view))
-	if log.magic != magic {
-		bytes := (*[unsafe.Sizeof(logMem{})]byte)(unsafe.Pointer(log))
-		for i := range bytes {
-			bytes[i] = 0
-		}
-		log.magic = magic
-		windows.FlushViewOfFile(view, uintptr(len(bytes)))
+	if access&windows.FILE_MAP_WRITE != 0 {
+		// New pagefile-backed mappings are already zeroed by Windows. Publish
+		// the header atomically without clearing another service's entries.
+		atomic.CompareAndSwapUint32(&log.magic, 0, magic)
+	}
+	if atomic.LoadUint32(&log.magic) != magic {
+		windows.UnmapViewOfFile(view)
+		return nil, windows.ERROR_INVALID_DATA
 	}
 
 	rl := &Ringlogger{
@@ -220,10 +224,6 @@ func (rl *Ringlogger) FollowFromCursor(cursor uint32) (followLines []FollowLine,
 }
 
 func (rl *Ringlogger) Close() error {
-	if rl.file != nil {
-		rl.file.Close()
-		rl.file = nil
-	}
 	if rl.log != nil {
 		windows.UnmapViewOfFile((uintptr)(unsafe.Pointer(rl.log)))
 		rl.log = nil
@@ -236,15 +236,7 @@ func (rl *Ringlogger) Close() error {
 }
 
 func (rl *Ringlogger) ExportInheritableMappingHandle() (handleToClose windows.Handle, err error) {
-	handleToClose, err = windows.CreateFileMapping(windows.Handle(rl.file.Fd()), nil, windows.PAGE_READONLY, 0, 0, nil)
-	if err != nil && err != windows.ERROR_ALREADY_EXISTS {
-		return
-	}
-	err = windows.SetHandleInformation(handleToClose, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT)
-	if err != nil {
-		windows.CloseHandle(handleToClose)
-		handleToClose = 0
-		return
-	}
+	process := windows.CurrentProcess()
+	err = windows.DuplicateHandle(process, rl.mapping, process, &handleToClose, windows.FILE_MAP_READ, true, 0)
 	return
 }

@@ -26,7 +26,7 @@ The tunnel service is a userspace service running as Local System, responsible f
 The manager service is a userspace service running as Local System, responsible for starting and stopping tunnel services, and ensuring a UI program with certain handles is available to Administrators. It exposes:
 
   - Extensive IPC using unnamed pipes, inherited by the UI process.
-  - A readable `CreateFileMapping` handle to a binary ringlog shared by all services, inherited by the UI process.
+  - A readable, inherited handle to a named, pagefile-backed shared-memory ringlog used by all services. No log file is opened on disk. The global mapping's DACL permits Local System to write and Administrators to read; limited-operator UIs receive only the inherited read handle.
   - It listens for service changes in tunnel services according to the string prefix "AmneziaWGTunnel$".
   - It manages DPAPI-encrypted configuration files in `C:\Program Files\AmneziaWG\Data`, which is created with `O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`, and makes some effort to enforce good configuration filenames.
   - The actual DPAPI-encrypted configuration files are created with `O:SYG:SYD:PAI(A;;FA;;;SY)(A;;SD;;;BA)`.

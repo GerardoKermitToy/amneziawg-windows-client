@@ -9,25 +9,35 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func DumpTo(inPath string, out io.Writer, continuous bool) error {
-	file, err := os.Open(inPath)
+var openFileMapping = windows.NewLazySystemDLL("kernel32.dll").NewProc("OpenFileMappingW")
+
+func openRinglogger(mappingName, tag string) (*Ringlogger, error) {
+	name, err := windows.UTF16PtrFromString(mappingName)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer file.Close()
-	mapping, err := windows.CreateFileMapping(windows.Handle(file.Fd()), nil, windows.PAGE_READONLY, 0, 0, nil)
-	if err != nil && err != windows.ERROR_ALREADY_EXISTS {
-		return err
+	handle, _, err := openFileMapping.Call(uintptr(windows.FILE_MAP_READ), 0, uintptr(unsafe.Pointer(name)))
+	if handle == 0 {
+		return nil, err
 	}
-	rl, err := newRingloggerFromMappingHandle(mapping, "DMP", windows.FILE_MAP_READ)
+	mapping := windows.Handle(handle)
+	rl, err := newRingloggerFromMappingHandle(mapping, tag, windows.FILE_MAP_READ)
 	if err != nil {
 		windows.CloseHandle(mapping)
+		return nil, err
+	}
+	return rl, nil
+}
+
+func DumpTo(mappingName string, out io.Writer, continuous bool) error {
+	rl, err := openRinglogger(mappingName, "DMP")
+	if err != nil {
 		return err
 	}
 	defer rl.Close()

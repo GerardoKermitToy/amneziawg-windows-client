@@ -70,7 +70,9 @@ Existing services receive the default recovery policy the next time they are ins
 
 ### Diagnostic Logs
 
-The manager and all tunnel services produce diagnostic logs in a shared ringbuffer-based log. This is shown in the UI, and also can be dumped to standard out using the command:
+The manager and all tunnel services produce diagnostic logs in a shared in-memory ringbuffer holding the most recent 2048 entries. No `Data\log.bin` file is created, opened, or updated. The buffer is shared across Windows sessions and disappears when the last process using it exits; logs do not survive a reboot. Existing `log.bin` files from older versions are not read or deleted automatically.
+
+The log is shown in the UI. Saving it to disk is an explicit action using the UI's Save button or redirecting `/dumplog` output. Administrators can dump the live buffer to standard out while a manager or tunnel service is running:
 
 ```text
 > amneziawg /dumplog > C:\path\to\diagnostic\log.txt

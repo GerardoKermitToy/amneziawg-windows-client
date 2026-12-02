@@ -224,7 +224,11 @@ func main() {
 		if len(os.Args) != 3 {
 			usage()
 		}
-		err := tunnel.Run(os.Args[2])
+		err := ringlogger.InitTunnelLogger()
+		if err != nil {
+			fatal(err)
+		}
+		err = tunnel.Run(os.Args[2])
 		if err != nil {
 			fatal(err)
 		}
@@ -279,11 +283,7 @@ func main() {
 		}
 		file := os.NewFile(uintptr(outputHandle), "stdout")
 		defer file.Close()
-		logPath, err := manager.LogFile(false)
-		if err != nil {
-			fatal(err)
-		}
-		err = ringlogger.DumpTo(logPath, file, len(os.Args) == 3 && os.Args[2] == "/tail")
+		err = ringlogger.DumpTo(ringlogger.GlobalMappingName, file, len(os.Args) == 3 && os.Args[2] == "/tail")
 		if err != nil {
 			fatal(err)
 		}

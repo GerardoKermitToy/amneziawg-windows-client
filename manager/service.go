@@ -9,7 +9,6 @@ import (
 	"errors"
 	"log"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"sync"
@@ -42,13 +41,7 @@ func (service *managerService) Execute(args []string, r <-chan svc.ChangeRequest
 		changes <- svc.Status{State: svc.StopPending}
 	}()
 
-	var logFile string
-	logFile, err = LogFile(true)
-	if err != nil {
-		serviceError = services.ErrorRingloggerOpen
-		return
-	}
-	err = ringlogger.InitGlobalLogger(logFile, "MGR")
+	err = ringlogger.InitGlobalLogger("MGR")
 	if err != nil {
 		serviceError = services.ErrorRingloggerOpen
 		return
@@ -351,12 +344,4 @@ loop:
 
 func Run() error {
 	return svc.Run("AmneziaWGManager", &managerService{})
-}
-
-func LogFile(createRoot bool) (string, error) {
-	root, err := conf.RootDirectory(createRoot)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(root, "log.bin"), nil
 }

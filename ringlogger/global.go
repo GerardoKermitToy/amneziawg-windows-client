@@ -8,16 +8,32 @@ package ringlogger
 import (
 	"log"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
+
+// GlobalMappingName is shared by the manager, tunnel services, and /dumplog
+// across Windows sessions. The buffer exists only while it has open users.
+const GlobalMappingName = `Global\AmneziaWG-Log`
 
 var Global *Ringlogger
 
-func InitGlobalLogger(file, tag string) error {
+func InitGlobalLogger(tag string) error {
 	if Global != nil {
 		return nil
 	}
-	var err error
-	Global, err = NewRinglogger(file, tag)
+	// Only Local System can write. Administrators can read using /dumplog;
+	// the UI receives a separate read-only inherited handle, including when
+	// running with the LimitedOperatorUI policy.
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;SY)(A;;GR;;;BA)")
+	if err != nil {
+		return err
+	}
+	attributes := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+	}
+	Global, err = newRinglogger(GlobalMappingName, tag, attributes)
 	if err != nil {
 		return err
 	}
